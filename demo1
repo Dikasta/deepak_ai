@@ -1,1 +1,362 @@
+❯ make a agent using python  for creating testcase if i'll give  Inputs (spec, code, API schema, user stories, past bugs)
 
+⏺ Skill(claude-api)
+Successfully loaded skill · 1 tool allowed
+
+⏺ Read(/private/tmp/claude-503/bundled-skills/2.1.318/123f6848e54f37e54e21c0d4b2b2aa1a/claude-api/python/claude-api/README.md)
+Read 569 lines
+
+⏺ Read(/private/tmp/claude-503/bundled-skills/2.1.318/123f6848e54f37e54e21c0d4b2b2aa1a/claude-api/python/claude-api/tool-use.md)
+Read 610 lines
+
+⏺ Bash(python3 --version; python3 -c "import anthropic; print('anthropic', anthropic.__version__)" 2>&1 | tail -1; python3 -c "import pytest; print('pytest', pytest.__version__)" 2>&1 | tail -1; ant auth status 2>&1 | head -5; echo "KEY set: ${ANTHROPIC_API_KEY:+yes}")
+Python 3.9.6
+ModuleNotFoundError: No module named 'anthropic'
+ModuleNotFoundError: No module named 'pytest'
+(eval):1: command not found: ant
+KEY set:
+
+⏺ Bash(ls /opt/homebrew/bin/python3* /usr/local/bin/python3* 2>/dev/null; which -a python3.10 python3.11 python3.12 python3.13 uv 2>/dev/null)
+Error: Exit code 1
+(eval):1: no matches found: /usr/local/bin/python3*
+python3.10 not found
+python3.11 not found
+python3.12 not found
+python3.13 not found
+uv not found
+
+
+⏺ Write(/Users/deepakkumar.maurya/testgen-agent/workspace_tools.py)
+
+Wrote 123 lines to /Users/deepakkumar.maurya/testgen-agent/workspace_tools.py
+"""Sandboxed file/test tools for the test-generation agent.
+
+Pure Python (no Anthropic SDK import) so the logic can be unit-tested on its own.
+All paths are resolved against a project root; anything that escapes it is refused.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", ".mypy_cache"}
+TEXT_SUFFIXES_OUT = {".py", ".md", ".json", ".txt"}  # what the agent may write
+MAX_LIST_ENTRIES = 500
+TEST_TIMEOUT_S = 120
+TEST_OUTPUT_TAIL_CHARS = 8000
+
+
+@dataclass
+class Workspace:
+    root: Path                      # project root; the agent can read anything under it
+    out_dir: Path                   # the ONLY place the agent can write (inside root)
+    pythonpath: list[Path] = field(default_factory=list)  # extra import roots for the code under test
+
+    def __post_init__(self) -> None:
+        self.root = self.root.resolve()
+        self.out_dir = (self.root / self.out_dir).resolve() if not self.out_dir.is_absolute() else self.out_dir.resolve()
+        if not self.out_dir.is_relative_to(self.root):
+            raise ValueError("out_dir must be inside the project root")
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.pythonpath = [(self.root / p).resolve() for p in self.pythonpath]
+
+    def resolve(self, rel: str) -> Path:
+        p = (self.root / rel).resolve()
+        if not p.is_relative_to(self.root):
+            raise ValueError(f"path escapes project root: {rel}")
+        return p
+
+    # ---- tools -----------------------------------------------------------------
+
+    def list_files(self, directory: str = ".") -> str:
+        base = self.resolve(directory)
+        if not base.is_dir():
+            return f"ERROR: not a directory: {directory}"
+        entries: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            for name in sorted(filenames):
+                entries.append(str((Path(dirpath) / name).relative_to(self.root)))
+                if len(entries) >= MAX_LIST_ENTRIES:
+                    entries.append(f"... stopped after {MAX_LIST_ENTRIES} entries; list a subdirectory")
+                    return "\n".join(entries)
+        return "\n".join(entries) or "(empty)"
+
+    def read_file(self, path: str, start_line: int = 1, max_lines: int = 1500) -> str:
+        p = self.resolve(path)
+        if not p.is_file():
+            return f"ERROR: not a file: {path}"
+        try:
+            lines = p.read_text(encoding="utf-8").splitlines()
+        except UnicodeDecodeError:
+            return f"ERROR: {path} is not UTF-8 text"
+        start = max(1, start_line)
+        chunk = lines[start - 1 : start - 1 + max_lines]
+        end = start + len(chunk) - 1
+        header = f"[{path}: lines {start}-{end} of {len(lines)}]"
+        if end < len(lines):
+            header += f" (more remains - call again with start_line={end + 1})"
+        body = "\n".join(f"{start + i:>5}  {line}" for i, line in enumerate(chunk))
+        return f"{header}\n{body}"
+
+    def write_file(self, path: str, content: str) -> str:
+        p = self.resolve(path)
+        if not p.is_relative_to(self.out_dir):
+            return f"ERROR: writes are only allowed under {self.out_dir.relative_to(self.root)}/"
+        if p.suffix not in TEXT_SUFFIXES_OUT:
+            return f"ERROR: only {sorted(TEXT_SUFFIXES_OUT)} files may be written"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return f"OK: wrote {p.relative_to(self.root)} ({len(content.splitlines())} lines)"
+
+    def run_tests(self, target: str = "", coverage_module: str = "") -> str:
+        t = self.resolve(target) if target else self.out_dir
+        if not t.is_relative_to(self.out_dir):
+            return f"ERROR: can only run tests under {self.out_dir.relative_to(self.root)}/"
+        cmd = [sys.executable, "-m", "pytest", str(t), "-q", "--tb=short", "-p", "no:cacheprovider", "-rxX"]
+        if coverage_module:
+            cmd += [f"--cov={coverage_module}", "--cov-report=term-missing"]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(self.root), *map(str, self.pythonpath), env.get("PYTHONPATH", "")]
+        )
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        try:
+            proc = subprocess.run(
+                cmd, cwd=self.root, env=env, capture_output=True, text=True, timeout=TEST_TIMEOUT_S
+            )
+        except subprocess.TimeoutExpired:
+            return f"ERROR: tests exceeded {TEST_TIMEOUT_S}s and were killed (infinite loop or hang?)"
+        out = (proc.stdout + proc.stderr).strip()
+        if len(out) > TEST_OUTPUT_TAIL_CHARS:
+            out = f"[output truncated to the last {TEST_OUTPUT_TAIL_CHARS} chars]\n" + out[-TEST_OUTPUT_TAIL_CHARS:]
+        return f"exit_code={proc.returncode}\n{out}"
+
+
+def expand_inputs(ws: Workspace, paths: list[str]) -> list[str]:
+    """Turn a mix of files and directories into a flat list of project-relative file paths."""
+    found: list[str] = []
+    for raw in paths:
+        p = ws.resolve(raw)
+        if p.is_file():
+            found.append(str(p.relative_to(ws.root)))
+        elif p.is_dir():
+            for dirpath, dirnames, filenames in os.walk(p):
+                dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+                for name in sorted(filenames):
+                    if not name.startswith("."):
+                        found.append(str((Path(dirpath) / name).relative_to(ws.root)))
+        else:
+            raise FileNotFoundError(f"input not found: {raw}")
+    return found
+
+
+⏺ Write(/Users/deepakkumar.maurya/testgen-agent/testgen_agent.py)
+
+Wrote 203 lines to /Users/deepakkumar.maurya/testgen-agent/testgen_agent.py
+#!/usr/bin/env python3
+"""Test-case generation agent.
+
+Give it any mix of: specs, source code, API schemas, user stories, past bug reports.
+It plans scenarios, writes pytest tests, RUNS them, fixes bad tests, flags suspected real
+bugs, and writes a report. Requires Python >= 3.10 and `pip install anthropic pytest pytest-cov`.
+
+Example:
+    python testgen_agent.py --project examples/shop \
+        --spec docs/spec.md --code src --stories docs/stories.md --bugs docs/bugs.md \
+        --pythonpath src --out generated_tests
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+import anthropic
+from anthropic import beta_tool
+
+from workspace_tools import Workspace, expand_inputs
+
+MODEL = os.environ.get("TESTGEN_MODEL", "claude-opus-5-5")
+
+SYSTEM_PROMPT = """\
+You are a senior QA engineer who writes pytest test suites. You are given project inputs of \
+several kinds (spec, code, API schema, user stories, past bugs). Use your tools to read them.
+
+Work in this order:
+
+1. UNDERSTAND. Read every input file listed. Derive the intended behavior from the spec, \
+stories and schema first; read the code second.
+2. PLAN. Write `<out>/test_plan.md`: a table of scenarios (ID | category | input | expected | \
+source). Categories: happy path, boundaries, invalid input, edge cases, security, regression \
+(one per past bug), negative. Every scenario cites the input that justifies its expected result.
+3. WRITE. Turn the plan into pytest files under the output directory. One behavior per test, \
+descriptive names, `pytest.mark.parametrize` for boundary tables, assertions on specific values \
+(never just "no exception"), no network access.
+4. RUN. Call run_tests after writing. Read failures carefully and classify each one:
+   - BAD TEST (wrong expectation, import error, typo, bad fixture) -> fix the test.
+   - REAL BUG (code contradicts the spec/story/bug report) -> do NOT edit the expectation to make \
+it pass. Keep the correct assertion and mark it \
+`@pytest.mark.xfail(strict=True, reason="BUG: <what is wrong, which spec line>")`.
+   - UNCLEAR (the inputs don't say what should happen) -> do not guess; list it under \
+"Open questions" in the report and leave it out of the suite.
+5. COVER. Re-run with coverage_module set to the module under test; add tests for uncovered \
+branches that matter.
+6. REPORT. Write `<out>/REPORT.md` with: what was generated, final pass/xfail counts, suspected \
+real bugs (each with the failing test name and the spec line it violates), open questions, and \
+any inputs you could not use.
+
+Rules:
+- Derive expected values from the spec/stories/bug reports, NOT from what the code happens to do. \
+Tests that mirror the implementation hide bugs.
+- Never delete or weaken a test just to make the run green.
+- Do not claim tests pass unless run_tests output shows it. Quote the actual counts.
+- You can only write inside the output directory. Never modify the code under test.
+"""
+
+
+def build_task(ws: Workspace, args: argparse.Namespace) -> str:
+    kinds = {
+        "spec": args.spec,
+        "code": args.code,
+        "api_schema": args.schema,
+        "user_stories": args.stories,
+        "past_bugs": args.bugs,
+    }
+    lines = [f"Project root: {ws.root}", f"Output directory (write here only): {ws.out_dir.relative_to(ws.root)}/", ""]
+    lines.append("Inputs (paths are relative to the project root):")
+    for kind, paths in kinds.items():
+        if paths:
+            files = expand_inputs(ws, paths)
+            lines.append(f"- {kind}:")
+            lines += [f"    {f}" for f in files]
+    if args.goal:
+        lines += ["", f"Extra instructions from the user: {args.goal}"]
+    if ws.pythonpath:
+        rels = [str(p.relative_to(ws.root)) for p in ws.pythonpath]
+        lines += ["", f"Importable roots for the code under test (already on PYTHONPATH): {rels}"]
+    lines += ["", "Generate the test suite now, following your process."]
+    return "\n".join(lines)
+
+
+def short(obj: dict, limit: int = 90) -> str:
+    text = json.dumps(obj, ensure_ascii=False)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Generate pytest tests from specs/code/schemas/stories/bugs.")
+    ap.add_argument("--project", default=".", help="project root (default: cwd)")
+    ap.add_argument("--spec", nargs="+", help="spec/requirements files or dirs")
+    ap.add_argument("--code", nargs="+", help="source files or dirs under test")
+    ap.add_argument("--schema", nargs="+", help="OpenAPI/JSON-schema files")
+    ap.add_argument("--stories", nargs="+", help="user stories / acceptance criteria")
+    ap.add_argument("--bugs", nargs="+", help="past bug reports (best source of regression tests)")
+    ap.add_argument("--out", default="generated_tests", help="output dir inside the project")
+    ap.add_argument("--pythonpath", nargs="*", default=[], help="extra import roots, e.g. src")
+    ap.add_argument("--goal", help="extra free-text instructions")
+    ap.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
+    ap.add_argument("--max-steps", type=int, default=40, help="cap on agent loop iterations")
+    args = ap.parse_args()
+
+    if not any([args.spec, args.code, args.schema, args.stories, args.bugs]):
+        ap.error("give at least one input (--spec/--code/--schema/--stories/--bugs)")
+
+    ws = Workspace(Path(args.project), Path(args.out), [Path(p) for p in args.pythonpath])
+    task = build_task(ws, args)
+
+    # Tools: thin wrappers so the SDK can derive each JSON schema from the signature + docstring.
+    @beta_tool
+    def list_files(directory: str = ".") -> str:
+        """List files under a directory of the project (recursive, skips caches and .git).
+
+        Args:
+            directory: Directory relative to the project root.
+        """
+        return ws.list_files(directory)
+
+    @beta_tool
+    def read_file(path: str, start_line: int = 1, max_lines: int = 1500) -> str:
+        """Read a text file with line numbers. Long files come back in chunks.
+
+        Args:
+            path: File path relative to the project root.
+            start_line: First line to return (1-based).
+            max_lines: Maximum number of lines to return.
+        """
+        return ws.read_file(path, start_line, max_lines)
+
+    @beta_tool
+    def write_file(path: str, content: str) -> str:
+        """Create or overwrite a file. Only allowed inside the output directory.
+
+        Args:
+            path: Path relative to the project root, inside the output directory.
+            content: Full file contents.
+        """
+        return ws.write_file(path, content)
+
+    @beta_tool
+    def run_tests(target: str = "", coverage_module: str = "") -> str:
+        """Run pytest on the generated tests and return the output (exit code, failures, summary).
+
+        Args:
+            target: A test file or directory inside the output directory. Empty runs everything.
+            coverage_module: Importable module name to measure coverage for, e.g. "cart". Empty skips coverage.
+        """
+        return ws.run_tests(target, coverage_module)
+
+    client = anthropic.Anthropic()
+    runner = client.beta.messages.tool_runner(
+        model=MODEL,
+        max_tokens=16000,
+        system=SYSTEM_PROMPT,
+        tools=[list_files, read_file, write_file, run_tests],
+        messages=[{"role": "user", "content": task}],
+        output_config={"effort": args.effort},
+        max_iterations=args.max_steps,
+    )
+
+    in_tok = out_tok = steps = 0
+    last = None
+    try:
+        for message in runner:
+            last = message
+            steps += 1
+            in_tok += message.usage.input_tokens
+            out_tok += message.usage.output_tokens
+            for block in message.content:
+                if block.type == "tool_use":
+                    print(f"[{steps:02d}] {block.name} {short(block.input)}")
+                elif block.type == "text" and block.text.strip():
+                    print(f"\n{block.text}\n")
+    except anthropic.AuthenticationError:
+        print("Auth failed: set ANTHROPIC_API_KEY or run `ant auth login`.", file=sys.stderr)
+        return 2
+    except anthropic.RateLimitError:
+        print("Rate limited - try again shortly.", file=sys.stderr)
+        return 2
+    except anthropic.APIStatusError as e:
+        print(f"API error {e.status_code}: {e.message}", file=sys.stderr)
+        return 2
+    except anthropic.APIConnectionError:
+        print("Network error talking to the API.", file=sys.stderr)
+        return 2
+
+    if last is not None and last.stop_reason == "tool_use":
+        print(f"Stopped at --max-steps={args.max_steps} before finishing; raise it to continue.", file=sys.stderr)
+    elif last is not None and last.stop_reason in ("max_tokens", "refusal"):
+        print(f"Run ended early (stop_reason={last.stop_reason}).", file=sys.stderr)
+
+    print(f"--- {steps} model turns, {in_tok} input / {out_tok} output tokens ({MODEL})")
+    print(f"--- tests: {ws.out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
