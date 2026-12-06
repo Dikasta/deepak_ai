@@ -1,0 +1,25 @@
+                    print(f"\n{block.text}\n")
+        if last is not None and last.stop_reason == "tool_use":
+            print(f"Stopped at --max-steps={args.max_steps} before finishing.", file=sys.stderr)
+        if args.keep_open and not args.headless:
+            input("Chrome is still open. Press Enter to close it... ")
+    except anthropic.AuthenticationError:
+        print("Auth failed: set ANTHROPIC_API_KEY or run `ant auth login`.", file=sys.stderr)
+        return 2
+    except anthropic.APIStatusError as e:
+        print(f"API error {e.status_code}: {e.message}", file=sys.stderr)
+        return 2
+    except anthropic.APIConnectionError:
+        print("Network error talking to the API.", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    finally:
+        browser.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
